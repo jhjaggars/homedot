@@ -1,7 +1,6 @@
 [Unit]
 Description=Check the Scarlett Solo for digital silence after it (re)appears; reset it once if silent
 Documentation=file://%h/code/homedot/scarlett/README.md
-# Started by udev (ENV{SYSTEMD_USER_WANTS}) when the Scarlett's USB device is added.
 After=pipewire.service pipewire-pulse.service wireplumber.service
 Wants=pipewire-pulse.service
 
@@ -9,3 +8,8 @@ Wants=pipewire-pulse.service
 Type=oneshot
 ExecStart=%h/.local/bin/scarlett-guard
 TimeoutStartSec=3min
+
+[Install]
+# The Scarlett's ALSA card, by serial: this device unit is (re)plugged every time the
+# Scarlett enumerates (KVM switch back, replug, login), and starts this unit.
+WantedBy=dev-snd-by\x2did-usb\x2dFocusrite_Scarlett_Solo_USB_Y7JWE2Q9B8387E\x2d00.device

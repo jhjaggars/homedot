@@ -2,10 +2,11 @@
 # Installed by scarlett/install-udev.sh. Must sort before 73-seat-late.rules for uaccess.
 #
 # uaccess: the logged-in seat user gets rw on this device's /dev/bus/usb node only,
-#   so scarlett-reset can USBDEVFS_RESET / rebind it without root. Nothing else on
-#   the hub (YubiKey, webcam, NIC) is affected.
-# systemd + SYSTEMD_USER_WANTS: when the device appears (hub reconnect, replug),
-#   the user's systemd starts scarlett-guard.service.
+#   so scarlett-reset's fallbacks (driver rebind, USB reset) run without root.
+#   Nothing else on the hub (YubiKey, webcam, NIC) is affected.
+# systemd + SYSTEMD_USER_WANTS: when the device appears (KVM switch back, replug),
+#   the user's systemd starts scarlett-guard.service. A second trigger alongside the
+#   unit's own WantedBy= on the Scarlett's ALSA device; both merge into one job.
 ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", \
   ATTR{idVendor}=="1235", ATTR{idProduct}=="8211", ATTR{serial}=="Y7JWE2Q9B8387E", \
   TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="scarlett-guard.service"

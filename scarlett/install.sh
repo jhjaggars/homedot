@@ -1,6 +1,7 @@
 #!/bin/bash
 # User-level install of the Scarlett guard (no root): scripts into ~/.local/bin,
-# the user unit into ~/.config/systemd/user. The udev rule needs root:
+# the user unit into ~/.config/systemd/user, enabled on the Scarlett's device.
+# Root part (uaccess for the rebind/USB-reset fallbacks, plus a udev trigger):
 #   sudo ./install-udev.sh
 set -euo pipefail
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
@@ -11,6 +12,7 @@ for f in scarlett-check scarlett-reset scarlett-guard; do
 done
 install -m644 "$DIR/systemd/scarlett-guard.service" "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
-echo "installed scarlett-{check,reset,guard} and scarlett-guard.service"
+systemctl --user enable scarlett-guard.service  # WantedBy the Scarlett's ALSA device
+echo "installed scarlett-{check,reset,guard} and scarlett-guard.service (enabled)"
 [[ -f /etc/udev/rules.d/70-scarlett-guard.rules ]] ||
-    echo "now run (root): sudo $DIR/install-udev.sh"
+    echo "also run (root, for the rebind/USB-reset fallbacks): sudo $DIR/install-udev.sh"

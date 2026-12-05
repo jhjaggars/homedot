@@ -1,6 +1,6 @@
 #!/bin/bash
-# Run by scarlett-guard.service (systemd user unit) each time the Scarlett is
-# plugged in / the hub reconnects: wait for PipeWire to see it, check for digital
+# Run by scarlett-guard.service (systemd user unit) each time the Scarlett's ALSA
+# card appears (KVM switch back from the Mac, replug, login): wait for PipeWire to see it, check for digital
 # silence, reset it once if silent, re-check, and tell the user what happened.
 # Everything printed here lands in the journal: journalctl --user -u scarlett-guard
 set -u
