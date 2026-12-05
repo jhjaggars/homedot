@@ -1,0 +1,88 @@
+#!/usr/bin/python3 -I
+"""Record ~1 s from the Scarlett's PipeWire source and fail if it is digital silence.
+
+Exit codes:
+  0  live: at least one non-zero sample
+  1  silent: every sample after the warm-up is exactly 0.0
+  2  could not check: source missing, muted in PipeWire, or no audio captured
+"""
+import argparse
+import array
+import math
+import os
+import subprocess
+import sys
+
+DEFAULT_SOURCE = os.environ.get(  # SCARLETT_SOURCE: test against another source
+    "SCARLETT_SOURCE",
+    "alsa_input.usb-Focusrite_Scarlett_Solo_USB_Y7JWE2Q9B8387E-00.HiFi__Mic1__source")
+RATE = 48000
+WARMUP_S = 0.25  # pw-record's first ~1024 samples are zeros even on a live mic
+WINDOW_S = 1.0
+
+
+def log(msg):
+    print(f"scarlett-check: {msg}", file=sys.stderr, flush=True)
+
+
+def source_present(name):
+    out = subprocess.run(
+        ["pactl", "list", "short", "sources"], capture_output=True, text=True
+    ).stdout
+    return any(line.split("\t")[1:2] == [name] for line in out.splitlines())
+
+
+def source_muted(name):
+    r = subprocess.run(
+        ["pactl", "get-source-mute", name], capture_output=True, text=True
+    )
+    return r.returncode == 0 and r.stdout.strip().endswith("yes")
+
+
+def record(name, seconds):
+    try:
+        r = subprocess.run(
+            ["pw-record", "--target", name, "--format", "f32", "--channels", "1",
+             "--rate", str(RATE), "--raw", "-"],
+            capture_output=True, timeout=seconds,
+        )
+        data = r.stdout
+    except subprocess.TimeoutExpired as e:  # the normal way out: we cut it off
+        data = e.stdout or b""
+    data = data[: len(data) - len(data) % 4]
+    return array.array("f", data)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--source", default=DEFAULT_SOURCE, help="PipeWire source node name")
+    p.add_argument("-q", "--quiet", action="store_true", help="only set the exit code")
+    a = p.parse_args()
+    say = (lambda m: None) if a.quiet else log
+
+    if not source_present(a.source):
+        say(f"source not found: {a.source}")
+        return 2
+    if source_muted(a.source):
+        say("source is muted in PipeWire; unmute it (a reset will not help)")
+        return 2
+
+    samples = record(a.source, WARMUP_S + WINDOW_S + 0.25)
+    body = samples[int(WARMUP_S * RATE):]
+    if len(body) < RATE // 2:
+        say(f"captured only {len(samples)} samples; cannot judge")
+        return 2
+
+    peak = max(abs(x) for x in body)
+    if peak == 0.0:
+        say(f"SILENT: {len(body)} samples, all exact zeros")
+        return 1
+    rms = math.sqrt(sum(x * x for x in body) / len(body))
+    say(f"live: {len(body)} samples, peak {20 * math.log10(peak):.1f} dBFS, "
+        f"rms {20 * math.log10(rms) if rms else -math.inf:.1f} dBFS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,218 @@
+#!/usr/bin/python3 -I
+"""Reset the Focusrite Scarlett Solo (by serial) in software, then re-check it.
+
+Escalates, stopping at the first step after which scarlett-check says it is live:
+  1. rebind:  detach snd-usb-audio from the Scarlett's interfaces and re-attach it
+              (usbfs USBDEVFS_DISCONNECT / USBDEVFS_CONNECT; no bus traffic)
+  2. reset:   USB port reset of the Scarlett alone (USBDEVFS_RESET, as `usbreset`
+              does); the device re-initialises and the driver re-probes
+
+Only the Scarlett's own /dev/bus/usb node is opened; the hub and its other devices
+(YubiKey, webcam, NIC) are never touched. No per-port power cycle: whether the
+Realtek RTS5411 hub can switch port power individually is unverified, and if it is
+ganged, cutting power would drop the YubiKey too.
+
+Needs write access to the Scarlett's usbfs node: install udev/70-scarlett-guard.rules
+(TAG+="uaccess" for this serial only).
+
+Exit codes: 0 live after a step (or already live with --if-silent),
+            1 still silent after every step, 2 could not act (no device, no access).
+"""
+import argparse
+import errno
+import fcntl
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+VENDOR, PRODUCT, SERIAL = "1235", "8211", "Y7JWE2Q9B8387E"
+SOURCE = "alsa_input.usb-Focusrite_Scarlett_Solo_USB_Y7JWE2Q9B8387E-00.HiFi__Mic1__source"
+HERE = os.path.dirname(os.path.realpath(__file__))
+CHECK = os.path.join(HERE, "scarlett-check")
+
+
+def _IO(t, nr):
+    return (ord(t) << 8) | nr
+
+
+def _IOWR(t, nr, size):
+    return (3 << 30) | (size << 16) | (ord(t) << 8) | nr
+
+
+USBDEVFS_IOCTL_STRUCT = "iiP"  # struct usbdevfs_ioctl { int ifno; int ioctl_code; void *data; }
+USBDEVFS_IOCTL = _IOWR("U", 18, struct.calcsize(USBDEVFS_IOCTL_STRUCT))
+USBDEVFS_RESET = _IO("U", 20)
+USBDEVFS_DISCONNECT = _IO("U", 22)
+USBDEVFS_CONNECT = _IO("U", 23)
+
+
+def log(msg):
+    print(f"scarlett-reset: {msg}", file=sys.stderr, flush=True)
+
+
+def find_device():
+    """Return the sysfs dir of the Scarlett with our serial, or None."""
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        if ":" in os.path.basename(d):
+            continue
+        try:
+            ids = [open(f"{d}/{a}").read().strip() for a in ("idVendor", "idProduct", "serial")]
+        except OSError:
+            continue
+        if ids == [VENDOR, PRODUCT, SERIAL]:
+            return d
+    return None
+
+
+def devnode(sysdir):
+    bus = int(open(f"{sysdir}/busnum").read())
+    dev = int(open(f"{sysdir}/devnum").read())
+    return f"/dev/bus/usb/{bus:03d}/{dev:03d}"
+
+
+def bound_interfaces(sysdir):
+    """Interface numbers that currently have a kernel driver (snd-usb-audio)."""
+    out = []
+    for i in sorted(glob.glob(f"{sysdir}/{os.path.basename(sysdir)}:*")):
+        if os.path.exists(f"{i}/driver"):
+            out.append(int(open(f"{i}/bInterfaceNumber").read(), 16))
+    return out
+
+
+def usbfs_ioctl(fd, ifno, code):
+    fcntl.ioctl(fd, USBDEVFS_IOCTL, struct.pack(USBDEVFS_IOCTL_STRUCT, ifno, code, 0))
+
+
+def source_present():
+    out = subprocess.run(["pactl", "list", "short", "sources"],
+                         capture_output=True, text=True).stdout
+    return any(l.split("\t")[1:2] == [SOURCE] for l in out.splitlines())
+
+
+def subscribe(timeout):
+    """Start `pactl subscribe` before acting, so no PipeWire event is missed."""
+    return subprocess.Popen(["timeout", str(timeout), "pactl", "subscribe"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+
+def wait_for_source(sub, timeout, gone_within=5):
+    """After a step: wait for the source to go away and come back (event-driven).
+
+    If PipeWire never drops the source within `gone_within` seconds, the step did
+    not disturb it; return whether it is there.
+    """
+    deadline = time.monotonic() + timeout
+    saw_remove = False
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if not saw_remove:
+                left = min(left, gone_within)
+            if left <= 0:
+                break
+            r, _, _ = select.select([sub.stdout], [], [], left)
+            if not r:
+                break
+            line = sub.stdout.readline()
+            if not line:
+                break
+            if "'remove' on source" in line:
+                saw_remove = True
+            elif "'new' on source" in line and saw_remove and source_present():
+                return True
+        return source_present()
+    finally:
+        sub.kill()
+        sub.wait()
+
+
+def check():
+    return subprocess.run([CHECK, "--source", SOURCE]).returncode
+
+
+def step_rebind(fd, sysdir):
+    ifaces = bound_interfaces(sysdir)
+    log(f"rebind: detaching snd-usb-audio from interfaces {ifaces}")
+    for n in reversed(ifaces):
+        try:
+            usbfs_ioctl(fd, n, USBDEVFS_DISCONNECT)
+        except OSError as e:
+            if e.errno != errno.ENODATA:  # already unbound by an earlier one
+                raise
+    time.sleep(0.5)
+    for n in ifaces:
+        try:
+            usbfs_ioctl(fd, n, USBDEVFS_CONNECT)
+        except OSError as e:
+            log(f"rebind: interface {n}: {e.strerror}")
+    left = set(ifaces) - set(bound_interfaces(sysdir))
+    if left:
+        log(f"rebind: interfaces {sorted(left)} did not re-bind")
+
+
+def step_reset(fd, sysdir):
+    log("reset: USBDEVFS_RESET on the Scarlett")
+    try:
+        fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+    except OSError as e:
+        # ENODEV/EIO: the device re-enumerated under a new address; that is a reset too
+        log(f"reset: ioctl returned {e.strerror}")
+
+
+STEPS = {"rebind": step_rebind, "reset": step_reset}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--if-silent", action="store_true",
+                   help="check first and do nothing if the Scarlett is already live")
+    p.add_argument("--only", choices=STEPS, help="run just this step (for testing)")
+    p.add_argument("--timeout", type=int, default=20,
+                   help="seconds to wait for PipeWire after each step (default 20)")
+    a = p.parse_args()
+
+    if a.if_silent and check() == 0:
+        log("already live; nothing to do")
+        return 0
+
+    for name in ([a.only] if a.only else list(STEPS)):
+        sysdir = find_device()
+        if not sysdir:
+            log(f"no USB device {VENDOR}:{PRODUCT} serial {SERIAL}")
+            return 2
+        node = devnode(sysdir)
+        try:
+            fd = os.open(node, os.O_RDWR)
+        except PermissionError:
+            log(f"no write access to {node}; install udev/70-scarlett-guard.rules")
+            return 2
+        sub = subscribe(a.timeout)
+        try:
+            STEPS[name](fd, sysdir)
+        except OSError as e:
+            log(f"{name}: failed: {e.strerror}")
+            sub.kill()
+            sub.wait()
+            continue
+        finally:
+            os.close(fd)
+
+        if not wait_for_source(sub, a.timeout):
+            log(f"{name}: PipeWire did not bring the source back within {a.timeout}s")
+            continue
+        rc = check()
+        if rc == 0:
+            log(f"live after {name}")
+            return 0
+        log(f"still not live after {name} (check exit {rc})")
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

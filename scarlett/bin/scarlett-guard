@@ -1,0 +1,63 @@
+#!/bin/bash
+# Run by scarlett-guard.service (systemd user unit) each time the Scarlett is
+# plugged in / the hub reconnects: wait for PipeWire to see it, check for digital
+# silence, reset it once if silent, re-check, and tell the user what happened.
+# Everything printed here lands in the journal: journalctl --user -u scarlett-guard
+set -u
+BIN=$(dirname "$(readlink -f "$0")")
+# SCARLETT_SOURCE overrides the source, for testing the silent path against a null source.
+SOURCE=${SCARLETT_SOURCE:-alsa_input.usb-Focusrite_Scarlett_Solo_USB_Y7JWE2Q9B8387E-00.HiFi__Mic1__source}
+export SCARLETT_SOURCE=$SOURCE
+STAMP=${XDG_RUNTIME_DIR:-/tmp}/scarlett-guard.last-reset
+
+TEST=; [[ $SOURCE == alsa_input.usb-Focusrite_Scarlett_Solo_USB_Y7JWE2Q9B8387E-* ]] || TEST="[test $SOURCE] "
+notify() {
+    local opts=(); [[ $1 == -u ]] && { opts=(-u "$2"); shift 2; }
+    notify-send --app-name=scarlett-guard --icon=audio-input-microphone "${opts[@]}" "$TEST$1" "$2" || true
+}
+
+# Wait (event-driven, bounded) for PipeWire to create the source.
+wait_source() {
+    local t=$1
+    coproc SUB { exec timeout "$t" pactl subscribe 2>/dev/null; }
+    if ! pactl list short sources | cut -f2 | grep -qxF "$SOURCE"; then
+        while read -r line <&"${SUB[0]}"; do
+            [[ $line == *"'new' on source"* ]] &&
+                pactl list short sources | cut -f2 | grep -qxF "$SOURCE" && break
+        done
+    fi
+    kill "$SUB_PID" 2>/dev/null; wait "$SUB_PID" 2>/dev/null
+    pactl list short sources | cut -f2 | grep -qxF "$SOURCE"
+}
+
+if ! wait_source 30; then
+    echo "PipeWire did not show $SOURCE within 30s; nothing checked"
+    exit 0
+fi
+
+"$BIN/scarlett-check"; rc=$?
+case $rc in
+    0) echo "Scarlett is live; nothing to do"; exit 0 ;;
+    2) echo "check could not judge (exit 2); not resetting"; exit 0 ;;
+esac
+
+# Silent. Reset at most once per 2 minutes, so a reset can never feed a loop.
+now=$(date +%s)
+if [[ -f $STAMP ]] && (( now - $(cat "$STAMP") < 120 )); then
+    echo "silent, but a reset already ran $(( now - $(cat "$STAMP") ))s ago; not repeating"
+    notify -u critical "Scarlett is silent" "A reset just ran and it is still silent: power-cycle it."
+    exit 1
+fi
+echo "$now" > "$STAMP"
+
+echo "Scarlett came back silent; resetting"
+"$BIN/scarlett-reset"; rc=$?
+case $rc in
+    0) echo "reset worked; Scarlett is live"
+       notify "Scarlett came back silent" "Reset it: it's live now." ;;
+    2) echo "reset could not run (exit 2)"
+       notify -u critical "Scarlett is silent" "Could not reset it (see journalctl --user -u scarlett-guard): power-cycle it." ;;
+    *) echo "still silent after reset"
+       notify -u critical "Scarlett is still silent" "Reset didn't help: power-cycle it." ;;
+esac
+exit $rc

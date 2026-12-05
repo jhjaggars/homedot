@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the Scarlett Solo for digital silence after it (re)appears; reset it once if silent
+Documentation=file://%h/code/homedot/scarlett/README.md
+# Started by udev (ENV{SYSTEMD_USER_WANTS}) when the Scarlett's USB device is added.
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/scarlett-guard
+TimeoutStartSec=3min
